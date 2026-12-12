@@ -1,14 +1,16 @@
-"""Configuración de TiendaDemo (VERSIÓN VULNERABLE para demo DevSecOps).
+"""Configuración de TiendaDemo (VERSIÓN CORREGIDA).
 
-Todos los valores son FALSOS e inventados para el laboratorio.
+Lee secretos desde variables de entorno; sin credenciales hardcodeadas.
 """
 
+from __future__ import annotations
+
+import os
+import secrets
+
 APP_NAME = "TiendaDemo — Peña de Lotería"
-APP_VERSION = "1.0.0-vulnerable"
+APP_VERSION = "1.0.0-segura"
 
-# Secreto hardcodeado a propósito (detectado por Bandit y Semgrep)
-JWT_SECRET = "tiendademo-dev-secret-2026"
-
-# Token interno inventado (detectado por la regla propia de .gitleaks.toml;
-# no coincide con ningún proveedor real para evitar falsos bloqueos de push protection)
-INTERNAL_API_TOKEN = "TNDM-INTERNAL-9f8e7d6c5b4a3210fedcba98"
+# En producción debe inyectarse por gestor de secretos / variable de entorno.
+JWT_SECRET = os.environ.get("TIENDADEMO_JWT_SECRET") or secrets.token_hex(32)
+INTERNAL_API_TOKEN = os.environ.get("TIENDADEMO_API_TOKEN", "")
