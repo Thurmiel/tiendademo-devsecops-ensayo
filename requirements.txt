@@ -1,6 +1,6 @@
 fastapi==0.115.6
 uvicorn==0.34.0
 httpx==0.28.1
-pytest==8.3.4
+pytest==9.2.0
 # Dependencia con CVEs conocidos a propósito (detectada por pip-audit en SCA)
 jinja2==3.1.3
