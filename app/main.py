@@ -1,12 +1,10 @@
-"""TiendaDemo API — Versión VULNERABLE (Demo 1 y paso inicial de Demo 2).
+"""TiendaDemo API — Versión CORREGIDA (solución aplicada en Demo 2).
 
-En clase hace de app de la peña de Lotería de la oficina: cada "pedido"
-es una participación con su número y su importe.
-
-Vulnerabilidades intencionadas:
-  1. BOLA (OWASP API1:2023) en GET /api/orders/{order_id}: no comprueba el propietario.
-  2. SQL Injection en GET /api/orders/search: interpola `q` en la consulta SQL.
-  3. Hash débil (MD5 sin sal) para contraseñas y secreto hardcodeado en app/config.py.
+Correcciones:
+  1. BOLA corregido en GET /api/orders/{order_id}: filtra por id Y owner.
+  2. SQL Injection corregida en GET /api/orders/search: consulta parametrizada.
+  3. Contraseñas hasheadas con PBKDF2-HMAC-SHA256 + sal por usuario.
+  4. Cabeceras HTTP de seguridad añadidas en middleware.
 """
 
 from __future__ import annotations
@@ -18,7 +16,7 @@ import json
 import sqlite3
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from app.config import APP_NAME, APP_VERSION, JWT_SECRET
@@ -26,9 +24,25 @@ from app.config import APP_NAME, APP_VERSION, JWT_SECRET
 app = FastAPI(title=APP_NAME, version=APP_VERSION)
 
 
-def _hash_password(password: str) -> str:
-    # Vulnerable a propósito (MD5 sin sal) -> detectado por Bandit (B324) y Semgrep
-    return hashlib.md5(password.encode("utf-8")).hexdigest()
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next: Any) -> Response:
+    response: Response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = "default-src 'none'"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+def _hash_password(password: str, salt: str) -> str:
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        100_000,
+    )
+    return dk.hex()
 
 
 def _init_db() -> sqlite3.Connection:
@@ -39,6 +53,7 @@ def _init_db() -> sqlite3.Connection:
         """
         CREATE TABLE users (
             username TEXT PRIMARY KEY,
+            salt TEXT NOT NULL,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL
         )
@@ -57,11 +72,11 @@ def _init_db() -> sqlite3.Connection:
         """
     )
     users = [
-        ("alice", _hash_password("alice123"), "user"),
-        ("bob", _hash_password("bob123"), "user"),
-        ("admin", _hash_password("admin123"), "admin"),
+        ("alice", "salt-alice-demo", _hash_password("alice123", "salt-alice-demo"), "user"),
+        ("bob", "salt-bob-demo", _hash_password("bob123", "salt-bob-demo"), "user"),
+        ("admin", "salt-admin-demo", _hash_password("admin123", "salt-admin-demo"), "admin"),
     ]
-    cur.executemany("INSERT INTO users VALUES (?, ?, ?)", users)
+    cur.executemany("INSERT INTO users VALUES (?, ?, ?, ?)", users)
 
     orders = [
         (199, "admin", "Décimo Peña Fondo Común", "04199", 10.0, "pagado"),
@@ -124,10 +139,13 @@ def health() -> dict[str, str]:
 def login(body: LoginRequest) -> dict[str, str]:
     cur = DB.cursor()
     row = cur.execute(
-        "SELECT username, password_hash FROM users WHERE username = ?",
+        "SELECT username, salt, password_hash FROM users WHERE username = ?",
         (body.username,),
     ).fetchone()
-    if row is None or row["password_hash"] != _hash_password(body.password):
+    if row is None:
+        raise HTTPException(status_code=401, detail="Credenciales incorrectas")
+    candidate = _hash_password(body.password, row["salt"])
+    if not hmac.compare_digest(row["password_hash"], candidate):
         raise HTTPException(status_code=401, detail="Credenciales incorrectas")
     return {
         "access_token": _create_token(row["username"]),
@@ -149,16 +167,15 @@ def list_orders(current_user: str = Depends(get_current_user)) -> list[dict[str,
 
 @app.get("/api/orders/search")
 def search_orders(
-    q: str = Query(..., min_length=1),
+    q: str = Query(..., min_length=1, max_length=80),
     current_user: str = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
-    # Vulnerable a SQL Injection a propósito -> detectado por Bandit (B608) y Semgrep
     cur = DB.cursor()
-    query = (
+    rows = cur.execute(
         "SELECT id, owner, producto, numero_loteria, importe_eur, estado "
-        f"FROM orders WHERE owner = '{current_user}' AND producto LIKE '%{q}%'"
-    )
-    rows = cur.execute(query).fetchall()
+        "FROM orders WHERE owner = ? AND producto LIKE ?",
+        (current_user, f"%{q}%"),
+    ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -167,15 +184,12 @@ def get_order(
     order_id: int,
     current_user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Devuelve una participación por ID.
-
-    FALLO BOLA: autentica al usuario, pero NO filtra por propietario en la consulta.
-    """
+    """Devuelve una participación solo si pertenece al usuario autenticado."""
     cur = DB.cursor()
     row = cur.execute(
         "SELECT id, owner, producto, numero_loteria, importe_eur, estado "
-        "FROM orders WHERE id = ?",
-        (order_id,),
+        "FROM orders WHERE id = ? AND owner = ?",
+        (order_id, current_user),
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Pedido no encontrado")
