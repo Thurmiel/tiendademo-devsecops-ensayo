@@ -233,8 +233,7 @@ jobs:
         id: checkov
         run: |
           set +e
-          mkdir -p checkov-out
-          checkov -d infra/terraform -f Dockerfile --config-file .checkov.yaml -o cli -o sarif --output-file-path console,checkov-out
+          checkov -d infra/terraform -f Dockerfile --config-file .checkov.yaml -o cli -o sarif --output-file-path console,checkov.sarif
           RC=$?
           echo "rc=$RC" >> "$GITHUB_OUTPUT"
           exit 0
@@ -255,10 +254,10 @@ jobs:
           exit 0
 
       - name: Subir SARIF de Checkov a pestaña Security
-        if: always() && hashFiles('checkov-out/results_sarif.sarif') != ''
+        if: always() && hashFiles('checkov.sarif') != ''
         uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
         with:
-          sarif_file: checkov-out/results_sarif.sarif
+          sarif_file: checkov.sarif
           category: checkov
 
       - name: Subir SARIF de Trivy IaC a pestaña Security
@@ -274,7 +273,7 @@ jobs:
         with:
           name: iac-sarif
           path: |
-            checkov-out/results_sarif.sarif
+            checkov.sarif
             trivy-iac.sarif
           if-no-files-found: ignore
 
