@@ -1,0 +1,19 @@
+title = "Reglas de Gitleaks para TiendaDemo"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignorar cachés, entornos virtuales y artefactos locales"
+paths = [
+  '''(^|/)__pycache__/''',
+  '''(^|/)\.venv/''',
+  '''(^|/)\.pytest_cache/''',
+  '''(^|/)\.terraform/''',
+]
+
+[[rules]]
+id = "tiendademo-internal-token"
+description = "Token interno inventado de TiendaDemo (regla propia de la demo)"
+regex = '''TNDM-[A-Z]+-[a-f0-9]{16,40}'''
+keywords = ["TNDM-"]

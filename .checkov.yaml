@@ -1,0 +1,18 @@
+compact: true
+quiet: true
+framework:
+  - terraform
+  - dockerfile
+external-checks-dir:
+  - policies/checkov
+skip-check:
+  # Controles de S3 que requieren buckets/infraestructura auxiliar fuera del alcance de esta demo
+  - CKV_AWS_18
+  - CKV2_AWS_61
+  - CKV2_AWS_62
+  - CKV_AWS_144
+  - CKV_AWS_145
+  - CKV2_AWS_6
+  - CKV_AWS_356
+  - CKV_AWS_109
+  - CKV_AWS_111

@@ -1,0 +1,428 @@
+name: "PR · Checks de Seguridad"
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      modo_auditoria:
+        description: "Ejecutar la puerta en modo auditoría (pasa en verde con aviso)"
+        required: false
+        type: boolean
+        default: false
+
+# Principio de mínimo privilegio: solo lectura por defecto.
+# Cada job pide únicamente los permisos adicionales imprescindibles.
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+
+jobs:
+  Secretos:
+    name: Secretos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout (historial completo para auditoría)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Instalar Gitleaks con hash SHA-256 verificado
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          rm -f /tmp/gitleaks.tar.gz
+          gitleaks version
+
+      - name: Escaneo del árbol actual (BLOQUEA)
+        id: arbol
+        run: |
+          set +e
+          gitleaks dir . --config .gitleaks.toml --no-banner --redact --verbose --report-format json --report-path gitleaks-dir.json
+          RC=$?
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit $RC
+
+      - name: Escaneo del historial completo (INFORMATIVO — el giro)
+        id: historial
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          gitleaks git . --config .gitleaks.toml --no-banner --redact --verbose --report-format json --report-path gitleaks-git.json
+          RC=$?
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Auditoría de secretos"
+            echo ""
+            if [[ "$RC" -ne 0 ]]; then
+              echo "> **El giro:** el historial de Git sigue conteniendo secretos en commits anteriores (como el primer commit)."
+              echo "> **Moraleja:** borrar un secreto en un commit posterior NO lo elimina del historial — **un secreto que llegó a Git se rota, no se borra**."
+            else
+              echo "No se encontraron secretos en el historial completo de Git."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $RC
+
+      - name: Subir informes de Gitleaks como artefactos
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gitleaks-reports
+          path: |
+            gitleaks-dir.json
+            gitleaks-git.json
+          if-no-files-found: ignore
+
+  SAST:
+    name: SAST
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar Semgrep y Bandit
+        run: |
+          python -m pip install --upgrade pip
+          pip install "semgrep>=1.100.0" "bandit[sarif]>=1.8.0"
+
+      - name: Ejecutar Semgrep (app/)
+        id: semgrep
+        run: |
+          set +e
+          semgrep scan --config p/python --config p/owasp-top-ten --sarif --output semgrep.sarif --error app
+          RC=$?
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Ejecutar Bandit (app/)
+        id: bandit
+        run: |
+          set +e
+          bandit -r app -ll -f sarif -o bandit.sarif
+          RC=$?
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          bandit -r app -ll || true
+          exit 0
+
+      - name: Subir SARIF de Semgrep a pestaña Security
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - name: Subir SARIF de Bandit a pestaña Security
+        if: always() && hashFiles('bandit.sarif') != ''
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
+        with:
+          sarif_file: bandit.sarif
+          category: bandit
+
+      - name: Subir SARIF de SAST como artefactos
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sast-sarif
+          path: |
+            semgrep.sarif
+            bandit.sarif
+          if-no-files-found: ignore
+
+      - name: Evaluar resultado SAST
+        run: |
+          echo "Semgrep RC=${{ steps.semgrep.outputs.rc }} | Bandit RC=${{ steps.bandit.outputs.rc }}"
+          if [[ "${{ steps.semgrep.outputs.rc }}" != "0" || "${{ steps.bandit.outputs.rc }}" != "0" ]]; then
+            echo "SAST encontró vulnerabilidades en app/."
+            exit 1
+          fi
+
+  SCA:
+    name: SCA
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar pip-audit y escanear requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pip-audit>=2.8.0"
+          pip-audit -r requirements.txt
+
+  Tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar dependencias y ejecutar tests de seguridad (incluye BOLA)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pytest -v
+
+  IaC:
+    name: IaC
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar Checkov y Trivy (SHA-256 verificado)
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install "checkov>=3.2.0"
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o /tmp/trivy.tar.gz
+          echo "${TRIVY_SHA256}  /tmp/trivy.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy
+          rm -f /tmp/trivy.tar.gz
+          trivy --version
+
+      - name: Ejecutar Checkov (Terraform + Dockerfile + política región UE)
+        id: checkov
+        run: |
+          set +e
+          mkdir -p checkov-out
+          checkov -d infra/terraform -f Dockerfile --config-file .checkov.yaml -o cli -o sarif --output-file-path console,checkov-out
+          RC=$?
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Ejecutar Trivy config (Terraform + Dockerfile)
+        id: trivy
+        run: |
+          set +e
+          trivy config --severity HIGH,CRITICAL --format sarif --output trivy-iac.sarif --exit-code 1 infra/terraform
+          RC_TF=$?
+          trivy config --severity HIGH,CRITICAL --exit-code 1 Dockerfile
+          RC_DK=$?
+          if [[ "$RC_TF" -ne 0 || "$RC_DK" -ne 0 ]]; then
+            echo "rc=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "rc=0" >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+
+      - name: Subir SARIF de Checkov a pestaña Security
+        if: always() && hashFiles('checkov-out/results_sarif.sarif') != ''
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
+        with:
+          sarif_file: checkov-out/results_sarif.sarif
+          category: checkov
+
+      - name: Subir SARIF de Trivy IaC a pestaña Security
+        if: always() && hashFiles('trivy-iac.sarif') != ''
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3
+        with:
+          sarif_file: trivy-iac.sarif
+          category: trivy-iac
+
+      - name: Subir SARIF de IaC como artefactos
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iac-sarif
+          path: |
+            checkov-out/results_sarif.sarif
+            trivy-iac.sarif
+          if-no-files-found: ignore
+
+      - name: Evaluar resultado IaC
+        run: |
+          echo "Checkov RC=${{ steps.checkov.outputs.rc }} | Trivy RC=${{ steps.trivy.outputs.rc }}"
+          if [[ "${{ steps.checkov.outputs.rc }}" != "0" || "${{ steps.trivy.outputs.rc }}" != "0" ]]; then
+            echo "IaC encontró errores de seguridad o incumplimiento de región UE."
+            exit 1
+          fi
+
+  DAST:
+    name: DAST
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Levantar API en local y ejecutar sondas dinámicas (DAST)
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+          API_PID=$!
+          trap 'kill $API_PID 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          python3 - <<'PY'
+          import json, sys, urllib.request, urllib.error, urllib.parse
+
+          BASE = "http://127.0.0.1:8000"
+          failures = []
+
+          # 1. Cabeceras de seguridad en /health
+          with urllib.request.urlopen(f"{BASE}/health") as r:
+              headers = {k.lower(): v for k, v in r.headers.items()}
+              for h in ("x-content-type-options", "x-frame-options", "content-security-policy"):
+                  if h not in headers:
+                      failures.append(f"Falta cabecera de seguridad: {h}")
+
+          # 2. Login como alice
+          req = urllib.request.Request(
+              f"{BASE}/api/login",
+              data=json.dumps({"username": "alice", "password": "alice123"}).encode(),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          token = json.loads(urllib.request.urlopen(req).read())["access_token"]
+          auth = {"Authorization": f"Bearer {token}"}
+
+          # 3. Prueba dinámica de BOLA sobre /api/orders/201 (de bob)
+          try:
+              r = urllib.request.urlopen(urllib.request.Request(f"{BASE}/api/orders/201", headers=auth))
+              failures.append(f"DAST BOLA: alice obtuvo HTTP {r.status} en /api/orders/201 ({r.read().decode()})")
+          except urllib.error.HTTPError as e:
+              if e.code not in (403, 404):
+                  failures.append(f"DAST BOLA: código inesperado {e.code}")
+
+          # 4. Prueba dinámica de SQLi sobre /api/orders/search
+          q = urllib.parse.quote("' OR '1'='1' --")
+          with urllib.request.urlopen(urllib.request.Request(f"{BASE}/api/orders/search?q={q}", headers=auth)) as r:
+              rows = json.loads(r.read())
+              other_owners = {row["owner"] for row in rows if row.get("owner") != "alice"}
+              if other_owners:
+                  failures.append(f"DAST SQLi: la búsqueda expuso pedidos de {sorted(other_owners)}")
+
+          if failures:
+              print("DAST FALLÓ:")
+              for f in failures:
+                  print(" -", f)
+              sys.exit(1)
+          print("DAST OK: cabeceras, autorización BOLA y resistencia a SQLi verificadas en vivo.")
+          PY
+
+  Puerta:
+    name: Puerta
+    needs: [Secretos, SAST, SCA, Tests, IaC, DAST]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      MODO_AUDITORIA_INPUT: ${{ inputs.modo_auditoria }}
+      MODO_AUDITORIA_VAR: ${{ vars.MODO_AUDITORIA }}
+      RES_SECRETOS: ${{ needs.Secretos.result }}
+      RES_SAST: ${{ needs.SAST.result }}
+      RES_SCA: ${{ needs.SCA.result }}
+      RES_TESTS: ${{ needs.Tests.result }}
+      RES_IAC: ${{ needs.IaC.result }}
+      RES_DAST: ${{ needs.DAST.result }}
+    steps:
+      - name: Evaluar puerta de seguridad (bloqueo o modo auditoría)
+        run: |
+          set -euo pipefail
+          MODO="${MODO_AUDITORIA_INPUT:-${MODO_AUDITORIA_VAR:-false}}"
+          echo "MODO_AUDITORIA=$MODO"
+
+          FAILED=()
+          [[ "$RES_SECRETOS" != "success" ]] && FAILED+=("Secretos ($RES_SECRETOS)")
+          [[ "$RES_SAST"     != "success" ]] && FAILED+=("SAST ($RES_SAST)")
+          [[ "$RES_SCA"      != "success" ]] && FAILED+=("SCA ($RES_SCA)")
+          [[ "$RES_TESTS"    != "success" ]] && FAILED+=("Tests ($RES_TESTS)")
+          [[ "$RES_IAC"      != "success" ]] && FAILED+=("IaC ($RES_IAC)")
+          [[ "$RES_DAST"     != "success" ]] && FAILED+=("DAST ($RES_DAST)")
+
+          {
+            echo "## Puerta de Seguridad DevSecOps"
+            echo ""
+            echo "| Check | Resultado |"
+            echo "|---|---|"
+            echo "| Secretos | \`$RES_SECRETOS\` |"
+            echo "| SAST | \`$RES_SAST\` |"
+            echo "| SCA | \`$RES_SCA\` |"
+            echo "| Tests (incluye BOLA) | \`$RES_TESTS\` |"
+            echo "| IaC (Checkov + región UE + Trivy) | \`$RES_IAC\` |"
+            echo "| DAST | \`$RES_DAST\` |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ ${#FAILED[@]} -eq 0 ]]; then
+            echo "Todos los controles en verde. Merge permitido." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [[ "$MODO" == "true" ]]; then
+            {
+              echo "> **AVISO · MODO AUDITORÍA ACTIVO (\`MODO_AUDITORIA=true\`):** la puerta pasa en verde sin bloquear."
+              echo "> En modo bloqueo habría detenido el merge por: ${FAILED[*]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "AVISO: MODO_AUDITORIA=true — habría bloqueado por: ${FAILED[*]}"
+            exit 0
+          fi
+
+          echo "BLOQUEADO por: ${FAILED[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1

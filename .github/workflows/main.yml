@@ -1,0 +1,211 @@
+name: "Main · Build, Firma y Despliegue en Floci"
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+
+jobs:
+  build:
+    name: Build, Trivy, SBOM y Firma
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      image_name: ${{ steps.meta.outputs.image_name }}
+      digest: ${{ steps.push.outputs.digest }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      trivy_result: ${{ steps.trivy.outputs.result }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Calcular metadatos de imagen
+        id: meta
+        run: |
+          OWNER_LOWER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "image_name=ghcr.io/${OWNER_LOWER}/tiendademo" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Login en GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build y push a GHCR
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_name }}:${{ steps.meta.outputs.short_sha }}
+            ${{ steps.meta.outputs.image_name }}:latest
+
+      - name: Instalar Trivy con hash SHA-256 verificado
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o /tmp/trivy.tar.gz
+          echo "${TRIVY_SHA256}  /tmp/trivy.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy
+          rm -f /tmp/trivy.tar.gz
+          trivy --version
+
+      - name: Generar SBOM CycloneDX y escanear imagen (CRITICAL con parche)
+        id: trivy
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          IMAGE_REF="${{ steps.meta.outputs.image_name }}@${{ steps.push.outputs.digest }}"
+          trivy image --format cyclonedx --output sbom-cyclonedx.json "$IMAGE_REF"
+          trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE_REF"
+          echo "result=OK (0 CRITICAL con parche disponible)" >> "$GITHUB_OUTPUT"
+
+      - name: Subir SBOM CycloneDX como artefacto
+        if: always() && hashFiles('sbom-cyclonedx.json') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-cyclonedx
+          path: sbom-cyclonedx.json
+
+      - name: Instalar Cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Firmar imagen sin claves (OIDC + Sigstore)
+        run: |
+          cosign sign --yes "${{ steps.meta.outputs.image_name }}@${{ steps.push.outputs.digest }}"
+
+  desplegar:
+    name: Desplegar en Floci
+    needs: build
+    environment: produccion
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      resources: ${{ steps.tf.outputs.resources }}
+      verify_status: ${{ steps.verify.outputs.status }}
+    services:
+      floci:
+        image: floci/floci@sha256:8e4febf54c41f18b68d7970e81143fea68ed5f50c54688fae0f23a122587a7b5
+        ports:
+          - 4566:4566
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Login en GHCR (solo lectura para cosign verify)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Instalar Cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Verificar firma OIDC de la imagen antes de desplegar
+        id: verify
+        run: |
+          set -euo pipefail
+          IMAGE_REF="${{ needs.build.outputs.image_name }}@${{ needs.build.outputs.digest }}"
+          cosign verify "$IMAGE_REF" \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/main.yml@refs/heads/main$" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          echo "status=Verificada (identidad OIDC de main.yml en main)" >> "$GITHUB_OUTPUT"
+
+      - name: Esperar a que Floci esté listo (health check)
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:4566/_floci/init | grep -q '"ready":true'; then
+              echo "Floci listo en intento $i."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: Floci no respondió a tiempo en http://localhost:4566/_floci/init"
+          exit 1
+
+      - name: Configurar Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+
+      - name: Generar floci_override.tf y aplicar Terraform contra Floci
+        id: tf
+        working-directory: infra/terraform
+        run: |
+          set -euo pipefail
+          # Credenciales de mentira: en real serían OIDC, como en la sesión 2
+          cat <<'TF' > floci_override.tf
+          # Credenciales de mentira: en real serían OIDC, como en la sesión 2
+          provider "aws" {
+            region                      = "eu-south-2"
+            access_key                  = "test"
+            secret_key                  = "test"
+            skip_credentials_validation = true
+            skip_requesting_account_id  = true
+            skip_metadata_api_check     = true
+            s3_use_path_style           = true
+
+            endpoints {
+              s3       = "http://localhost:4566"
+              sqs      = "http://localhost:4566"
+              dynamodb = "http://localhost:4566"
+              kms      = "http://localhost:4566"
+              sts      = "http://localhost:4566"
+              iam      = "http://localhost:4566"
+            }
+          }
+          TF
+
+          terraform init -input=false
+          terraform apply -auto-approve -input=false
+
+          RESOURCES=$(terraform state list | paste -sd ", " -)
+          echo "resources=${RESOURCES}" >> "$GITHUB_OUTPUT"
+          echo "Recursos creados en Floci: ${RESOURCES}"
+
+  resumen:
+    name: Resumen del despliegue
+    needs: [build, desplegar]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Publicar resumen en Step Summary
+        run: |
+          {
+            echo "## Despliegue completado en Floci"
+            echo ""
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Imagen | \`${{ needs.build.outputs.image_name }}:${{ needs.build.outputs.short_sha }}\` |"
+            echo "| Digest | \`${{ needs.build.outputs.digest }}\` |"
+            echo "| Trivy (CRITICAL con parche) | ${{ needs.build.outputs.trivy_result }} |"
+            echo "| SBOM | Artefacto \`sbom-cyclonedx\` (CycloneDX JSON) |"
+            echo "| Firma Cosign | ${{ needs.desplegar.outputs.verify_status }} |"
+            echo "| Entorno | \`produccion\` (aprobación manual completada) |"
+            echo "| Recursos en Floci | \`${{ needs.desplegar.outputs.resources }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,12 @@
+metadata:
+  id: "CKV_TIENDADEMO_EU_REGION"
+  name: "Asegurar que la infraestructura de TiendaDemo se despliega en una región de la UE (eu-*)"
+  category: "GENERAL_SECURITY"
+  severity: "HIGH"
+definition:
+  cond_type: "attribute"
+  resource_types:
+    - "aws_s3_bucket"
+  attribute: "tags.Region"
+  operator: "starting_with"
+  value: "eu-"
